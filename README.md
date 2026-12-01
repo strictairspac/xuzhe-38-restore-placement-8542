@@ -130,6 +130,19 @@ API 网关 `http://127.0.0.1:18277`。直接后端端口为 `19277`，数据库�
 }
 ```
 
+## 校准岗分卷领取与到期清理
+
+重建通过的基准带按分卷入库，校准岗从接口分段领取；入库、领取和清理共用数据库事务与行锁裁决并发。
+
+1. `POST /api/calibration/volumes` 提交分卷（operator/admin）。服务把 `body_hex` 写入后**从库中读回**，由 MySQL `SHA2`/`CRC32` 独立回算整卷校验码，与随卷校验码一致才置 `released` 并签发放行凭据；不符则置 `blocked` 且不放行（HTTP 422，返回期望与读回值对照）。blocked 分卷可重新提交，原地复用同一卷号。
+2. `POST /api/calibration/claims` 按 `volume_id` 开领。领取期限默认 15 分钟，期限内可凭回执续取；同一校准员在期限内重复开领（如回执丢失重试）**幂等返回原回执**，不产生新领取。
+3. `POST /api/calibration/claims/{receipt}/fetch` 凭回执续取分卷内容，自动累计 `fetch_count`。回执与校准员绑定，他人持回执续取返回 404；超过领取期限返回 410，需重新开领。
+4. 分卷有保留期限（入库时 `retain_minutes`，默认 1440 分钟）。超过保留期的分卷**拒绝新领取**（410）；但已经开领的分卷在其领取期限内仍可续取，重试开领仍返回原回执。
+5. `POST /api/calibration/sweep`（worker 也会按 30 秒周期自动清理）回收超过保留期、且不存在有效领取的分卷：清空 `body_hex`、置 `recycled`、关闭未结束领取。清理逐卷独立事务并对卷行加锁，单卷失败不影响其它卷，重试时已回收卷自动跳过；仍在领取窗口内的分卷受守卫保护，不会被误删。
+6. `GET /api/calibration/volumes/{id}/credential` 查询放行凭据。凭据独立成表，**卷内容回收后仍可查**，仅额外标注 `recycled_at_ms`。
+
+辅助接口：`GET /api/calibration/volumes`、`GET /api/calibration/volumes/{id}`、`GET /api/calibration/claims/{receipt}`。查看类接口 viewer 及以上角色可用，写入与领取需要 operator/admin。
+
 ## 目录与配置
 
 - `backend/src/domain/` 包含业务规格、输入、样本和机制实现。
@@ -138,6 +151,7 @@ API 网关 `http://127.0.0.1:18277`。直接后端端口为 `19277`，数据库�
 - `backend/src/constants.py` 和 OpenAPI 定义角色与运行状态。任务状态依次为 queued、running、succeeded 或 failed。
 - `.env.example` 包含回环端口、数据库驱动、Redis 地址、JWT 与 seed 配置。
 - 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务。BI 或其他下游可读取导出的 JSON。
+- `backend/tests/` 使用 SQLite 内存库与 FastAPI TestClient 覆盖入库读回校验、领取幂等、续取期限、清理守卫与凭据留存，本地运行 `python -m pytest`（在 `backend/` 目录）。
 - 停止并清除本次演示数据使用 `docker compose down -v --remove-orphans`。
 
 ## 许可证
